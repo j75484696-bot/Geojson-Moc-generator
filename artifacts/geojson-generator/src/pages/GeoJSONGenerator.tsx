@@ -19,26 +19,36 @@ interface GeneratorInputs {
   maxAreaHa: number;
 }
 
+interface PolygonCenter {
+  lat: string;
+  lng: string;
+}
+
 interface ValidationErrors {
   [key: string]: string;
 }
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
-const MAX_RETRIES = 200;
+const MAX_RETRIES = 300;
 const HA_TO_M2 = 10000;
 
 const DEFAULT_INPUTS: GeneratorInputs = {
-  minLat: -10,
-  maxLat: 10,
-  minLng: -10,
-  maxLng: 10,
+  minLat: -30,
+  maxLat: 30,
+  minLng: -30,
+  maxLng: 30,
   numPolygons: 5,
   minVertices: 4,
   maxVertices: 7,
-  minAreaHa: 50,
-  maxAreaHa: 200,
+  minAreaHa: 5000,
+  maxAreaHa: 20000,
 };
+
+const POLYGON_COLORS = [
+  "#3b82f6", "#22c55e", "#ef4444", "#f59e0b", "#a855f7",
+  "#06b6d4", "#ec4899", "#14b8a6", "#f97316", "#6366f1",
+];
 
 // ─── Leaflet Icon Fix ─────────────────────────────────────────────────────────
 
@@ -49,96 +59,169 @@ L.Icon.Default.mergeOptions({
   shadowUrl: "https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png",
 });
 
-// ─── Polygon Generation Logic ─────────────────────────────────────────────────
+// ─── Helpers ─────────────────────────────────────────────────────────────────
 
-/**
- * Round a coordinate value to max 6 decimal places.
- */
 function round6(n: number): number {
   return Math.round(n * 1e6) / 1e6;
 }
 
-/**
- * Generate a random number in [min, max].
- */
 function randBetween(min: number, max: number): number {
   return min + Math.random() * (max - min);
 }
 
+/** Generate a random center lat/lng within the bounding box */
+function randomCenter(inputs: GeneratorInputs): { lat: string; lng: string } {
+  const lat = round6(randBetween(inputs.minLat, inputs.maxLat));
+  const lng = round6(randBetween(inputs.minLng, inputs.maxLng));
+  return { lat: String(lat), lng: String(lng) };
+}
+
+// ─── Polygon Generation ───────────────────────────────────────────────────────
+
 /**
- * Generate a single random polygon as a GeoJSON Feature<Polygon>.
- * Uses star-shaped approach: sample random angles sorted CCW around a center,
- * scale radii to meet area constraints.
+ * Build a single polygon Feature around a center point with a target area.
+ * Angles are sorted CCW to prevent self-intersection.
  */
-function generatePolygon(
-  inputs: GeneratorInputs,
+function buildPolygon(
   centerLat: number,
   centerLng: number,
   targetAreaM2: number,
   vertexCount: number
 ): Feature<Polygon> | null {
-  // Approximate degrees per meter at this latitude
   const mPerDegLat = 111320;
   const mPerDegLng = 111320 * Math.cos((centerLat * Math.PI) / 180);
 
-  // Estimate a base radius (in degrees) from target area
   const baseRadiusM = Math.sqrt(targetAreaM2 / Math.PI);
   const baseRadiusLat = baseRadiusM / mPerDegLat;
   const baseRadiusLng = baseRadiusM / mPerDegLng;
 
-  // Generate angles (sorted CCW to avoid self-intersection)
-  const angles: number[] = [];
-  for (let i = 0; i < vertexCount; i++) {
-    angles.push(Math.random() * 2 * Math.PI);
-  }
+  // Random angles sorted CCW → no self-intersections
+  const angles: number[] = Array.from({ length: vertexCount }, () => Math.random() * 2 * Math.PI);
   angles.sort((a, b) => a - b);
 
-  // Build initial coordinates with small random radius variation
   const coords: Position[] = angles.map((angle) => {
-    const radiusFactor = 0.6 + Math.random() * 0.8;
-    const lat = round6(centerLat + Math.sin(angle) * baseRadiusLat * radiusFactor);
-    const lng = round6(centerLng + Math.cos(angle) * baseRadiusLng * radiusFactor);
-    return [lng, lat];
+    const r = 0.55 + Math.random() * 0.9; // radius jitter 55%–145%
+    return [
+      round6(centerLng + Math.cos(angle) * baseRadiusLng * r),
+      round6(centerLat + Math.sin(angle) * baseRadiusLat * r),
+    ];
   });
+  coords.push([...coords[0]]); // close ring
 
-  // Close polygon (GeoJSON requires first == last)
-  coords.push([...coords[0]]);
+  const feat = turf.polygon([coords]);
+  const actualArea = turf.area(feat);
+  if (actualArea === 0) return null;
 
-  const feature = turf.polygon([coords]);
+  // Scale vertices around center to hit target area
+  const scale = Math.sqrt(targetAreaM2 / actualArea);
+  const scaled: Position[] = coords.slice(0, -1).map(([lng, lat]) => [
+    round6(centerLng + (lng - centerLng) * scale),
+    round6(centerLat + (lat - centerLat) * scale),
+  ]);
+  scaled.push([...scaled[0]]);
 
-  // Calculate actual area and scale to match target
-  const actualAreaM2 = turf.area(feature);
-  if (actualAreaM2 === 0) return null;
+  return turf.polygon([scaled]);
+}
 
-  const scaleFactor = Math.sqrt(targetAreaM2 / actualAreaM2);
+function polygonsConflict(a: Feature<Polygon>, b: Feature<Polygon>): boolean {
+  try {
+    if (turf.intersect(turf.featureCollection([a, b]))) return true;
+    if (turf.booleanContains(a, b) || turf.booleanContains(b, a)) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
 
-  // Re-scale all points around the center
-  const scaledCoords: Position[] = coords.slice(0, -1).map((c) => {
-    const dLng = (c[0] - centerLng) * scaleFactor;
-    const dLat = (c[1] - centerLat) * scaleFactor;
-    return [round6(centerLng + dLng), round6(centerLat + dLat)];
-  });
-  scaledCoords.push([...scaledCoords[0]]);
-
-  return turf.polygon([scaledCoords]);
+function ensureCCW(feat: Feature<Polygon>): Feature<Polygon> {
+  return turf.rewind(feat, { reverse: false }) as Feature<Polygon>;
 }
 
 /**
- * Validate and build inputs from form strings. Returns errors if any.
+ * Generate the full FeatureCollection.
+ * centers[i] — if lat/lng are valid numbers, use that center; otherwise pick randomly.
  */
-function validateInputs(
-  raw: Record<string, string>
-): { inputs: GeneratorInputs | null; errors: ValidationErrors } {
+function generatePolygons(
+  inputs: GeneratorInputs,
+  centers: PolygonCenter[]
+): { fc: FeatureCollection<Polygon>; generated: number; discarded: number } {
+  const accepted: Feature<Polygon>[] = [];
+  let discarded = 0;
+  let attempts = 0;
+
+  for (let i = 0; i < inputs.numPolygons; i++) {
+    let placed = false;
+    let perPolyAttempts = 0;
+    const maxPerPoly = Math.ceil(MAX_RETRIES / inputs.numPolygons) + 20;
+
+    while (!placed && perPolyAttempts < maxPerPoly) {
+      perPolyAttempts++;
+      attempts++;
+
+      // Resolve center: manual if valid, else random
+      const rawLat = parseFloat(centers[i]?.lat ?? "");
+      const rawLng = parseFloat(centers[i]?.lng ?? "");
+      const useManual = !isNaN(rawLat) && !isNaN(rawLng);
+      const centerLat = useManual ? rawLat : randBetween(inputs.minLat, inputs.maxLat);
+      const centerLng = useManual ? rawLng : randBetween(inputs.minLng, inputs.maxLng);
+
+      const vertexCount =
+        Math.floor(randBetween(inputs.minVertices, inputs.maxVertices + 1 - 1e-9));
+      const targetAreaM2 = randBetween(inputs.minAreaHa * HA_TO_M2, inputs.maxAreaHa * HA_TO_M2);
+
+      const poly = buildPolygon(centerLat, centerLng, targetAreaM2, vertexCount);
+      if (!poly) { discarded++; continue; }
+
+      // Area check
+      const areaHa = turf.area(poly) / HA_TO_M2;
+      if (areaHa < inputs.minAreaHa * 0.8 || areaHa > inputs.maxAreaHa * 1.2) {
+        discarded++;
+        continue;
+      }
+
+      // Overlap/containment check against already-accepted polygons
+      let conflicts = false;
+      for (const existing of accepted) {
+        if (polygonsConflict(poly, existing)) { conflicts = true; break; }
+      }
+      if (conflicts) { discarded++; continue; }
+
+      accepted.push(ensureCCW(poly));
+      placed = true;
+    }
+
+    if (!placed) discarded++;
+  }
+
+  const fc: FeatureCollection<Polygon> = {
+    type: "FeatureCollection",
+    features: accepted.map((f, i) => ({
+      ...f,
+      properties: {
+        id: i + 1,
+        area_ha: round6(turf.area(f) / HA_TO_M2),
+        vertices: f.geometry.coordinates[0].length - 1,
+        center_lat: round6(turf.centroid(f).geometry.coordinates[1]),
+        center_lng: round6(turf.centroid(f).geometry.coordinates[0]),
+      },
+    })),
+  };
+
+  return { fc, generated: accepted.length, discarded };
+}
+
+// ─── Validation ───────────────────────────────────────────────────────────────
+
+function validateInputs(raw: Record<string, string>): {
+  inputs: GeneratorInputs | null;
+  errors: ValidationErrors;
+} {
   const errors: ValidationErrors = {};
   const parse = (key: string, label: string, isInt = false): number | null => {
     const v = parseFloat(raw[key]);
-    if (isNaN(v)) {
-      errors[key] = `${label} must be a number`;
-      return null;
-    }
+    if (isNaN(v)) { errors[key] = `${label} must be a number`; return null; }
     if (isInt && !Number.isInteger(Number(raw[key]))) {
-      errors[key] = `${label} must be a whole number`;
-      return null;
+      errors[key] = `${label} must be a whole number`; return null;
     }
     return isInt ? Math.round(v) : v;
   };
@@ -153,209 +236,45 @@ function validateInputs(
   const minAreaHa = parse("minAreaHa", "Min Area");
   const maxAreaHa = parse("maxAreaHa", "Max Area");
 
-  if (minLat !== null && maxLat !== null && minLat >= maxLat)
-    errors.maxLat = "Max Latitude must be greater than Min Latitude";
-  if (minLng !== null && maxLng !== null && minLng >= maxLng)
-    errors.maxLng = "Max Longitude must be greater than Min Longitude";
-  if (minLat !== null && (minLat < -90 || minLat > 90))
-    errors.minLat = "Latitude must be between -90 and 90";
-  if (maxLat !== null && (maxLat < -90 || maxLat > 90))
-    errors.maxLat = "Latitude must be between -90 and 90";
-  if (minLng !== null && (minLng < -180 || minLng > 180))
-    errors.minLng = "Longitude must be between -180 and 180";
-  if (maxLng !== null && (maxLng < -180 || maxLng > 180))
-    errors.maxLng = "Longitude must be between -180 and 180";
-  if (numPolygons !== null && (numPolygons < 1 || numPolygons > 100))
-    errors.numPolygons = "Number of polygons must be between 1 and 100";
-  if (minVertices !== null && minVertices < 3)
-    errors.minVertices = "Min vertices must be at least 3";
-  if (maxVertices !== null && maxVertices > 10)
-    errors.maxVertices = "Max vertices must be at most 10";
-  if (minVertices !== null && maxVertices !== null && minVertices > maxVertices)
-    errors.maxVertices = "Max vertices must be >= Min vertices";
-  if (minAreaHa !== null && minAreaHa <= 0)
-    errors.minAreaHa = "Min area must be > 0";
-  if (minAreaHa !== null && maxAreaHa !== null && minAreaHa > maxAreaHa)
-    errors.maxAreaHa = "Max area must be >= Min area";
+  if (minLat !== null && maxLat !== null && minLat >= maxLat) errors.maxLat = "Must be > Min Latitude";
+  if (minLng !== null && maxLng !== null && minLng >= maxLng) errors.maxLng = "Must be > Min Longitude";
+  if (minLat !== null && (minLat < -90 || minLat > 90)) errors.minLat = "Must be −90 to 90";
+  if (maxLat !== null && (maxLat < -90 || maxLat > 90)) errors.maxLat = "Must be −90 to 90";
+  if (minLng !== null && (minLng < -180 || minLng > 180)) errors.minLng = "Must be −180 to 180";
+  if (maxLng !== null && (maxLng < -180 || maxLng > 180)) errors.maxLng = "Must be −180 to 180";
+  if (numPolygons !== null && (numPolygons < 1 || numPolygons > 100)) errors.numPolygons = "Must be 1–100";
+  if (minVertices !== null && minVertices < 3) errors.minVertices = "Must be ≥ 3";
+  if (maxVertices !== null && maxVertices > 10) errors.maxVertices = "Must be ≤ 10";
+  if (minVertices !== null && maxVertices !== null && minVertices > maxVertices) errors.maxVertices = "Must be ≥ Min";
+  if (minAreaHa !== null && minAreaHa <= 0) errors.minAreaHa = "Must be > 0";
+  if (minAreaHa !== null && maxAreaHa !== null && minAreaHa > maxAreaHa) errors.maxAreaHa = "Must be ≥ Min";
 
   if (Object.keys(errors).length > 0) return { inputs: null, errors };
-
   return {
     inputs: {
-      minLat: minLat!,
-      maxLat: maxLat!,
-      minLng: minLng!,
-      maxLng: maxLng!,
-      numPolygons: numPolygons!,
-      minVertices: minVertices!,
-      maxVertices: maxVertices!,
-      minAreaHa: minAreaHa!,
-      maxAreaHa: maxAreaHa!,
+      minLat: minLat!, maxLat: maxLat!, minLng: minLng!, maxLng: maxLng!,
+      numPolygons: numPolygons!, minVertices: minVertices!, maxVertices: maxVertices!,
+      minAreaHa: minAreaHa!, maxAreaHa: maxAreaHa!,
     },
     errors: {},
   };
 }
 
-/**
- * Check if two GeoJSON polygons overlap or one contains the other.
- */
-function polygonsConflict(
-  a: Feature<Polygon>,
-  b: Feature<Polygon>
-): boolean {
-  try {
-    const intersection = turf.intersect(turf.featureCollection([a, b]));
-    if (intersection) return true;
-    // Also check containment
-    if (turf.booleanContains(a, b) || turf.booleanContains(b, a)) return true;
-    return false;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Ensure polygon follows CCW winding (GeoJSON standard).
- */
-function ensureCCW(feature: Feature<Polygon>): Feature<Polygon> {
-  return turf.rewind(feature, { reverse: false }) as Feature<Polygon>;
-}
-
-/**
- * Generate a full FeatureCollection of non-overlapping polygons.
- */
-function generatePolygons(inputs: GeneratorInputs): {
-  fc: FeatureCollection<Polygon>;
-  generated: number;
-  discarded: number;
-} {
-  const accepted: Feature<Polygon>[] = [];
-  let discarded = 0;
-  let attempts = 0;
-
-  while (accepted.length < inputs.numPolygons && attempts < MAX_RETRIES) {
-    attempts++;
-
-    // Pick random center within bounding box (with margin)
-    const centerLat = randBetween(inputs.minLat, inputs.maxLat);
-    const centerLng = randBetween(inputs.minLng, inputs.maxLng);
-
-    // Random vertex count and area
-    const vertexCount =
-      Math.floor(randBetween(inputs.minVertices, inputs.maxVertices + 1)) ||
-      inputs.minVertices;
-    const targetAreaM2 = randBetween(
-      inputs.minAreaHa * HA_TO_M2,
-      inputs.maxAreaHa * HA_TO_M2
-    );
-
-    const poly = generatePolygon(
-      inputs,
-      centerLat,
-      centerLng,
-      targetAreaM2,
-      vertexCount
-    );
-
-    if (!poly) {
-      discarded++;
-      continue;
-    }
-
-    // Validate: all coordinates within bounding box
-    const coords = poly.geometry.coordinates[0];
-    const outOfBounds = coords.some(
-      (c) =>
-        c[1] < inputs.minLat ||
-        c[1] > inputs.maxLat ||
-        c[0] < inputs.minLng ||
-        c[0] > inputs.maxLng
-    );
-    if (outOfBounds) {
-      discarded++;
-      continue;
-    }
-
-    // Validate: area within range
-    const areaM2 = turf.area(poly);
-    const areaHa = areaM2 / HA_TO_M2;
-    if (areaHa < inputs.minAreaHa || areaHa > inputs.maxAreaHa) {
-      discarded++;
-      continue;
-    }
-
-    // Validate: no overlap/containment with accepted polygons
-    let conflicts = false;
-    for (const existing of accepted) {
-      if (polygonsConflict(poly, existing)) {
-        conflicts = true;
-        break;
-      }
-    }
-    if (conflicts) {
-      discarded++;
-      continue;
-    }
-
-    // Ensure CCW winding order
-    const ccwPoly = ensureCCW(poly);
-    accepted.push(ccwPoly);
-  }
-
-  const fc: FeatureCollection<Polygon> = {
-    type: "FeatureCollection",
-    features: accepted.map((f, i) => ({
-      ...f,
-      properties: {
-        id: i + 1,
-        area_ha: round6(turf.area(f) / HA_TO_M2),
-        vertices: f.geometry.coordinates[0].length - 1,
-      },
-    })),
-  };
-
-  return { fc, generated: accepted.length, discarded };
-}
-
-// ─── Map Bounds Updater ───────────────────────────────────────────────────────
+// ─── Map helpers ──────────────────────────────────────────────────────────────
 
 function MapBoundsUpdater({ geojson }: { geojson: FeatureCollection<Polygon> | null }) {
   const map = useMap();
-
   useEffect(() => {
-    if (!geojson || geojson.features.length === 0) return;
+    if (!geojson || !geojson.features.length) return;
     try {
       const bounds = L.geoJSON(geojson).getBounds();
-      if (bounds.isValid()) {
-        map.fitBounds(bounds, { padding: [40, 40] });
-      }
-    } catch {
-      // ignore
-    }
+      if (bounds.isValid()) map.fitBounds(bounds, { padding: [40, 40] });
+    } catch { /* ignore */ }
   }, [geojson, map]);
-
   return null;
 }
 
-// ─── GeoJSON Feature Styling ─────────────────────────────────────────────────
-
-const POLYGON_COLORS = [
-  "#2563eb", "#16a34a", "#dc2626", "#d97706", "#9333ea",
-  "#0891b2", "#be185d", "#15803d", "#b45309", "#4338ca",
-];
-
-function polygonStyle(feature: Feature | undefined, index: number) {
-  const color = POLYGON_COLORS[index % POLYGON_COLORS.length];
-  return {
-    color,
-    weight: 2,
-    opacity: 0.9,
-    fillColor: color,
-    fillOpacity: 0.25,
-  };
-}
-
-// ─── Input Field ─────────────────────────────────────────────────────────────
+// ─── Sub-components ───────────────────────────────────────────────────────────
 
 interface InputFieldProps {
   label: string;
@@ -368,35 +287,21 @@ interface InputFieldProps {
   hint?: string;
 }
 
-function InputField({
-  label,
-  name,
-  value,
-  onChange,
-  error,
-  step = "any",
-  placeholder,
-  hint,
-}: InputFieldProps) {
+function InputField({ label, name, value, onChange, error, step = "any", placeholder, hint }: InputFieldProps) {
   return (
     <div className="flex flex-col gap-1">
-      <label htmlFor={name} className="text-sm font-medium text-gray-700">
+      <label htmlFor={name} className="text-sm font-medium text-white/70">
         {label}
-        {hint && <span className="text-xs text-gray-400 ml-1 font-normal">{hint}</span>}
+        {hint && <span className="text-xs text-white/40 ml-1 font-normal">{hint}</span>}
       </label>
       <input
-        id={name}
-        name={name}
-        type="number"
-        step={step}
-        value={value}
-        onChange={onChange}
-        placeholder={placeholder}
-        className={`border rounded-lg px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 transition ${
-          error ? "border-red-400 bg-red-50" : "border-gray-300"
+        id={name} name={name} type="number" step={step}
+        value={value} onChange={onChange} placeholder={placeholder}
+        className={`border rounded-lg px-3 py-2 text-sm bg-white/10 text-white placeholder-white/30 focus:outline-none focus:ring-2 focus:ring-blue-400 transition ${
+          error ? "border-red-400/60 bg-red-500/10" : "border-white/20"
         }`}
       />
-      {error && <p className="text-xs text-red-500">{error}</p>}
+      {error && <p className="text-xs text-red-400">{error}</p>}
     </div>
   );
 }
@@ -417,61 +322,106 @@ export default function GeoJSONGenerator() {
   });
 
   const [errors, setErrors] = useState<ValidationErrors>({});
+
+  // Centers list — one per polygon, starts empty (will randomize on first generate)
+  const [centers, setCenters] = useState<PolygonCenter[]>(
+    Array.from({ length: DEFAULT_INPUTS.numPolygons }, () => ({ lat: "", lng: "" }))
+  );
+
   const [geojson, setGeojson] = useState<FeatureCollection<Polygon> | null>(null);
   const [geojsonString, setGeojsonString] = useState<string>("");
   const [loading, setLoading] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string>("");
-  const [generated, setGenerated] = useState<number>(0);
-  const [discarded, setDiscarded] = useState<number>(0);
-  const geojsonLayerKey = useRef(0);
+  const [generatedCount, setGeneratedCount] = useState(0);
+  const [discardedCount, setDiscardedCount] = useState(0);
+  const layerKey = useRef(0);
+
+  // Keep centers list in sync with numPolygons field
+  const numPolygonsValue = parseInt(formValues.numPolygons) || DEFAULT_INPUTS.numPolygons;
 
   const handleChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
-    setFormValues((prev) => ({ ...prev, [e.target.name]: e.target.value }));
-    setErrors((prev) => {
-      const next = { ...prev };
-      delete next[e.target.name];
+    const { name, value } = e.target;
+    setFormValues((prev) => ({ ...prev, [name]: value }));
+    setErrors((prev) => { const n = { ...prev }; delete n[name]; return n; });
+
+    // Sync centers array length when numPolygons changes
+    if (name === "numPolygons") {
+      const n = Math.max(1, Math.min(100, parseInt(value) || 1));
+      setCenters((prev) => {
+        if (n > prev.length) {
+          return [...prev, ...Array.from({ length: n - prev.length }, () => ({ lat: "", lng: "" }))];
+        }
+        return prev.slice(0, n);
+      });
+    }
+  }, []);
+
+  const handleCenterChange = useCallback((index: number, field: "lat" | "lng", value: string) => {
+    setCenters((prev) => {
+      const next = [...prev];
+      next[index] = { ...next[index], [field]: value };
       return next;
     });
   }, []);
 
+  const randomizeCenter = useCallback((index: number) => {
+    const { inputs } = validateInputs(formValues);
+    if (!inputs) return;
+    const c = randomCenter(inputs);
+    setCenters((prev) => {
+      const next = [...prev];
+      next[index] = c;
+      return next;
+    });
+  }, [formValues]);
+
+  const randomizeAllCenters = useCallback(() => {
+    const { inputs } = validateInputs(formValues);
+    if (!inputs) return;
+    const n = Math.max(1, Math.min(100, parseInt(formValues.numPolygons) || 1));
+    setCenters(Array.from({ length: n }, () => randomCenter(inputs)));
+  }, [formValues]);
+
+  const clearAllCenters = useCallback(() => {
+    const n = Math.max(1, Math.min(100, parseInt(formValues.numPolygons) || 1));
+    setCenters(Array.from({ length: n }, () => ({ lat: "", lng: "" })));
+  }, [formValues.numPolygons]);
+
   const handleGenerate = useCallback(() => {
     const { inputs, errors: valErrors } = validateInputs(formValues);
-    if (!inputs) {
-      setErrors(valErrors);
-      return;
-    }
+    if (!inputs) { setErrors(valErrors); return; }
     setErrors({});
     setLoading(true);
-    setStatusMsg("Generating polygons...");
+    setStatusMsg("Generating polygons…");
 
-    // Run in next tick to allow loading UI to render
     setTimeout(() => {
       try {
-        const result = generatePolygons(inputs);
-        const formatted = JSON.stringify(result.fc, null, 2);
-        geojsonLayerKey.current++;
+        const result = generatePolygons(inputs, centers);
+        layerKey.current++;
         setGeojson(result.fc);
-        setGeojsonString(formatted);
-        setGenerated(result.generated);
-        setDiscarded(result.discarded);
+        setGeojsonString(JSON.stringify(result.fc, null, 2));
+        setGeneratedCount(result.generated);
+        setDiscardedCount(result.discarded);
 
         if (result.generated < inputs.numPolygons) {
           setStatusMsg(
-            `Generated ${result.generated} of ${inputs.numPolygons} requested polygons after ${MAX_RETRIES} attempts. ${result.discarded} polygons were discarded (constraints or overlaps).`
+            `Generated ${result.generated} of ${inputs.numPolygons} polygons. ` +
+            `${result.discarded} candidates discarded (overlaps / constraints).`
           );
         } else {
           setStatusMsg(
-            `Successfully generated ${result.generated} polygon${result.generated !== 1 ? "s" : ""}. ${result.discarded} candidates discarded.`
+            `${result.generated} polygon${result.generated !== 1 ? "s" : ""} generated. ` +
+            `${result.discarded} candidates discarded.`
           );
         }
       } catch (err) {
-        setStatusMsg("An error occurred during generation. Please check your inputs.");
+        setStatusMsg("Error during generation. Check your inputs.");
         console.error(err);
       } finally {
         setLoading(false);
       }
     }, 10);
-  }, [formValues]);
+  }, [formValues, centers]);
 
   const handleDownload = useCallback(() => {
     if (!geojsonString) return;
@@ -484,10 +434,13 @@ export default function GeoJSONGenerator() {
     URL.revokeObjectURL(url);
   }, [geojsonString]);
 
+  const clampedNum = Math.max(1, Math.min(100, numPolygonsValue));
+  const centersToShow = centers.slice(0, clampedNum);
+
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-900 via-blue-950 to-slate-900 text-white">
       {/* Header */}
-      <header className="border-b border-white/10 bg-white/5 backdrop-blur px-6 py-4">
+      <header className="border-b border-white/10 bg-white/5 backdrop-blur-sm px-6 py-4">
         <div className="max-w-7xl mx-auto flex items-center gap-3">
           <div className="w-8 h-8 rounded-lg bg-blue-500 flex items-center justify-center flex-shrink-0">
             <svg viewBox="0 0 24 24" fill="none" className="w-5 h-5 text-white" stroke="currentColor" strokeWidth={2}>
@@ -501,58 +454,105 @@ export default function GeoJSONGenerator() {
         </div>
       </header>
 
-      <div className="max-w-7xl mx-auto px-4 py-6 grid grid-cols-1 lg:grid-cols-[380px_1fr] gap-6">
+      <div className="max-w-7xl mx-auto px-4 py-6 grid grid-cols-1 lg:grid-cols-[400px_1fr] gap-6">
 
-        {/* ── Left Panel: Inputs ── */}
-        <aside className="flex flex-col gap-4">
+        {/* ── Left Panel ── */}
+        <aside className="flex flex-col gap-4 overflow-y-auto" style={{ maxHeight: "calc(100vh - 80px)" }}>
 
           {/* Bounding Box */}
           <section className="bg-white/5 border border-white/10 rounded-2xl p-5">
-            <h2 className="text-sm font-semibold text-white/80 uppercase tracking-wider mb-4">Bounding Box</h2>
+            <h2 className="text-xs font-semibold text-white/50 uppercase tracking-widest mb-4">Bounding Box</h2>
             <div className="grid grid-cols-2 gap-3">
-              <div className="[&_label]:text-white/70 [&_input]:bg-white/10 [&_input]:border-white/20 [&_input]:text-white [&_input]:placeholder-white/30 [&_input:focus]:ring-blue-400">
-                <InputField label="Min Latitude" name="minLat" value={formValues.minLat} onChange={handleChange} error={errors.minLat} step="0.000001" placeholder="-90 to 90" />
-              </div>
-              <div className="[&_label]:text-white/70 [&_input]:bg-white/10 [&_input]:border-white/20 [&_input]:text-white [&_input]:placeholder-white/30 [&_input:focus]:ring-blue-400">
-                <InputField label="Max Latitude" name="maxLat" value={formValues.maxLat} onChange={handleChange} error={errors.maxLat} step="0.000001" placeholder="-90 to 90" />
-              </div>
-              <div className="[&_label]:text-white/70 [&_input]:bg-white/10 [&_input]:border-white/20 [&_input]:text-white [&_input]:placeholder-white/30 [&_input:focus]:ring-blue-400">
-                <InputField label="Min Longitude" name="minLng" value={formValues.minLng} onChange={handleChange} error={errors.minLng} step="0.000001" placeholder="-180 to 180" />
-              </div>
-              <div className="[&_label]:text-white/70 [&_input]:bg-white/10 [&_input]:border-white/20 [&_input]:text-white [&_input]:placeholder-white/30 [&_input:focus]:ring-blue-400">
-                <InputField label="Max Longitude" name="maxLng" value={formValues.maxLng} onChange={handleChange} error={errors.maxLng} step="0.000001" placeholder="-180 to 180" />
-              </div>
+              <InputField label="Min Latitude" name="minLat" value={formValues.minLat} onChange={handleChange} error={errors.minLat} step="0.000001" placeholder="-90 to 90" />
+              <InputField label="Max Latitude" name="maxLat" value={formValues.maxLat} onChange={handleChange} error={errors.maxLat} step="0.000001" placeholder="-90 to 90" />
+              <InputField label="Min Longitude" name="minLng" value={formValues.minLng} onChange={handleChange} error={errors.minLng} step="0.000001" placeholder="-180 to 180" />
+              <InputField label="Max Longitude" name="maxLng" value={formValues.maxLng} onChange={handleChange} error={errors.maxLng} step="0.000001" placeholder="-180 to 180" />
             </div>
+            <p className="text-xs text-white/30 mt-3">Used as fallback for polygons with no manual center.</p>
           </section>
 
           {/* Polygon Settings */}
           <section className="bg-white/5 border border-white/10 rounded-2xl p-5">
-            <h2 className="text-sm font-semibold text-white/80 uppercase tracking-wider mb-4">Polygon Settings</h2>
+            <h2 className="text-xs font-semibold text-white/50 uppercase tracking-widest mb-4">Polygon Settings</h2>
             <div className="flex flex-col gap-3">
-              <div className="[&_label]:text-white/70 [&_input]:bg-white/10 [&_input]:border-white/20 [&_input]:text-white [&_input]:placeholder-white/30 [&_input:focus]:ring-blue-400">
-                <InputField label="Number of Polygons" name="numPolygons" value={formValues.numPolygons} onChange={handleChange} error={errors.numPolygons} step="1" placeholder="1–100" hint="max 100" />
+              <InputField label="Number of Polygons" name="numPolygons" value={formValues.numPolygons} onChange={handleChange} error={errors.numPolygons} step="1" placeholder="1–100" hint="max 100" />
+              <div className="grid grid-cols-2 gap-3">
+                <InputField label="Min Vertices" name="minVertices" value={formValues.minVertices} onChange={handleChange} error={errors.minVertices} step="1" hint="≥ 3" />
+                <InputField label="Max Vertices" name="maxVertices" value={formValues.maxVertices} onChange={handleChange} error={errors.maxVertices} step="1" hint="≤ 10" />
               </div>
               <div className="grid grid-cols-2 gap-3">
-                <div className="[&_label]:text-white/70 [&_input]:bg-white/10 [&_input]:border-white/20 [&_input]:text-white [&_input]:placeholder-white/30 [&_input:focus]:ring-blue-400">
-                  <InputField label="Min Vertices" name="minVertices" value={formValues.minVertices} onChange={handleChange} error={errors.minVertices} step="1" hint="≥ 3" />
-                </div>
-                <div className="[&_label]:text-white/70 [&_input]:bg-white/10 [&_input]:border-white/20 [&_input]:text-white [&_input]:placeholder-white/30 [&_input:focus]:ring-blue-400">
-                  <InputField label="Max Vertices" name="maxVertices" value={formValues.maxVertices} onChange={handleChange} error={errors.maxVertices} step="1" hint="≤ 10" />
-                </div>
+                <InputField label="Min Area (ha)" name="minAreaHa" value={formValues.minAreaHa} onChange={handleChange} error={errors.minAreaHa} step="1" />
+                <InputField label="Max Area (ha)" name="maxAreaHa" value={formValues.maxAreaHa} onChange={handleChange} error={errors.maxAreaHa} step="1" />
               </div>
             </div>
           </section>
 
-          {/* Area Constraints */}
+          {/* Polygon Centers */}
           <section className="bg-white/5 border border-white/10 rounded-2xl p-5">
-            <h2 className="text-sm font-semibold text-white/80 uppercase tracking-wider mb-4">Area Constraints</h2>
-            <div className="grid grid-cols-2 gap-3">
-              <div className="[&_label]:text-white/70 [&_input]:bg-white/10 [&_input]:border-white/20 [&_input]:text-white [&_input]:placeholder-white/30 [&_input:focus]:ring-blue-400">
-                <InputField label="Min Area (ha)" name="minAreaHa" value={formValues.minAreaHa} onChange={handleChange} error={errors.minAreaHa} step="0.1" />
+            <div className="flex items-center justify-between mb-3">
+              <h2 className="text-xs font-semibold text-white/50 uppercase tracking-widest">Polygon Centers</h2>
+              <div className="flex gap-2">
+                <button
+                  onClick={randomizeAllCenters}
+                  title="Randomize all centers within bounding box"
+                  className="text-xs bg-blue-600/30 hover:bg-blue-600/50 border border-blue-500/30 text-blue-300 px-2.5 py-1 rounded-lg transition"
+                >
+                  Randomize All
+                </button>
+                <button
+                  onClick={clearAllCenters}
+                  title="Clear all centers (will use random)"
+                  className="text-xs bg-white/5 hover:bg-white/10 border border-white/10 text-white/50 px-2.5 py-1 rounded-lg transition"
+                >
+                  Clear All
+                </button>
               </div>
-              <div className="[&_label]:text-white/70 [&_input]:bg-white/10 [&_input]:border-white/20 [&_input]:text-white [&_input]:placeholder-white/30 [&_input:focus]:ring-blue-400">
-                <InputField label="Max Area (ha)" name="maxAreaHa" value={formValues.maxAreaHa} onChange={handleChange} error={errors.maxAreaHa} step="0.1" />
-              </div>
+            </div>
+            <p className="text-xs text-white/30 mb-4">
+              Set a center for each polygon, or leave blank to place randomly within the bounding box.
+            </p>
+            <div className="flex flex-col gap-2 max-h-80 overflow-y-auto pr-1">
+              {centersToShow.map((center, i) => (
+                <div key={i} className="flex items-center gap-2">
+                  {/* Color chip + label */}
+                  <div className="flex items-center gap-1.5 flex-shrink-0 w-12">
+                    <span
+                      className="w-3 h-3 rounded-sm flex-shrink-0"
+                      style={{ backgroundColor: POLYGON_COLORS[i % POLYGON_COLORS.length] }}
+                    />
+                    <span className="text-xs text-white/40 font-mono">#{i + 1}</span>
+                  </div>
+
+                  {/* Lat input */}
+                  <input
+                    type="number"
+                    step="0.000001"
+                    placeholder="Lat"
+                    value={center.lat}
+                    onChange={(e) => handleCenterChange(i, "lat", e.target.value)}
+                    className="flex-1 min-w-0 border border-white/15 rounded-lg px-2 py-1.5 text-xs bg-white/8 text-white placeholder-white/25 focus:outline-none focus:ring-1 focus:ring-blue-400"
+                  />
+
+                  {/* Lng input */}
+                  <input
+                    type="number"
+                    step="0.000001"
+                    placeholder="Lng"
+                    value={center.lng}
+                    onChange={(e) => handleCenterChange(i, "lng", e.target.value)}
+                    className="flex-1 min-w-0 border border-white/15 rounded-lg px-2 py-1.5 text-xs bg-white/8 text-white placeholder-white/25 focus:outline-none focus:ring-1 focus:ring-blue-400"
+                  />
+
+                  {/* Randomize single */}
+                  <button
+                    onClick={() => randomizeCenter(i)}
+                    title="Randomize this center"
+                    className="flex-shrink-0 w-7 h-7 flex items-center justify-center rounded-lg bg-white/5 hover:bg-blue-600/30 border border-white/10 text-white/40 hover:text-blue-300 transition text-base"
+                  >
+                    ⟳
+                  </button>
+                </div>
+              ))}
             </div>
           </section>
 
@@ -569,7 +569,7 @@ export default function GeoJSONGenerator() {
                     <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
                     <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.4 0 0 5.4 0 12h4z" />
                   </svg>
-                  Generating...
+                  Generating…
                 </>
               ) : (
                 "Generate GeoJSON"
@@ -584,12 +584,12 @@ export default function GeoJSONGenerator() {
             </button>
           </div>
 
-          {/* Status */}
+          {/* Status message */}
           {statusMsg && (
             <div className={`rounded-xl p-3 text-sm border ${
-              generated < parseInt(formValues.numPolygons) && generated > 0
+              generatedCount < clampedNum && generatedCount > 0
                 ? "bg-yellow-500/10 border-yellow-500/30 text-yellow-300"
-                : generated === 0 && statusMsg.includes("error")
+                : generatedCount === 0
                 ? "bg-red-500/10 border-red-500/30 text-red-300"
                 : "bg-green-500/10 border-green-500/30 text-green-300"
             }`}>
@@ -597,19 +597,26 @@ export default function GeoJSONGenerator() {
             </div>
           )}
 
-          {/* Stats */}
+          {/* Generated polygon details */}
           {geojson && geojson.features.length > 0 && (
             <div className="bg-white/5 border border-white/10 rounded-2xl p-4">
-              <h3 className="text-xs font-semibold text-white/50 uppercase tracking-wider mb-3">Polygon Details</h3>
-              <div className="flex flex-col gap-1.5 max-h-48 overflow-y-auto pr-1">
+              <h3 className="text-xs font-semibold text-white/40 uppercase tracking-widest mb-3">Results</h3>
+              <div className="flex flex-col gap-1.5 max-h-44 overflow-y-auto pr-1">
                 {geojson.features.map((f, i) => (
                   <div key={i} className="flex items-center gap-2 text-xs">
                     <span
                       className="w-3 h-3 rounded-sm flex-shrink-0"
                       style={{ backgroundColor: POLYGON_COLORS[i % POLYGON_COLORS.length] }}
                     />
-                    <span className="text-white/60">
-                      #{i + 1} — {f.properties?.vertices} vertices — {Number(f.properties?.area_ha).toFixed(2)} ha
+                    <span className="text-white/60 font-mono">
+                      #{i + 1}
+                    </span>
+                    <span className="text-white/40">·</span>
+                    <span className="text-white/60">{f.properties?.vertices} verts</span>
+                    <span className="text-white/40">·</span>
+                    <span className="text-white/60">{Number(f.properties?.area_ha).toLocaleString(undefined, { maximumFractionDigits: 0 })} ha</span>
+                    <span className="text-white/40 ml-auto font-mono text-[10px]">
+                      {f.properties?.center_lat}, {f.properties?.center_lng}
                     </span>
                   </div>
                 ))}
@@ -618,38 +625,38 @@ export default function GeoJSONGenerator() {
           )}
         </aside>
 
-        {/* ── Right Panel: Map + JSON ── */}
+        {/* ── Right Panel ── */}
         <div className="flex flex-col gap-4">
-
           {/* Map */}
-          <div className="bg-white/5 border border-white/10 rounded-2xl overflow-hidden" style={{ height: "400px" }}>
-            {typeof window !== "undefined" && (
-              <MapContainer
-                center={[0, 0]}
-                zoom={3}
-                style={{ width: "100%", height: "100%" }}
-                scrollWheelZoom={true}
-              >
-                <TileLayer
-                  attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
-                  url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+          <div className="bg-white/5 border border-white/10 rounded-2xl overflow-hidden relative" style={{ height: "420px" }}>
+            <MapContainer
+              center={[0, 0]}
+              zoom={3}
+              style={{ width: "100%", height: "100%" }}
+              scrollWheelZoom
+            >
+              <TileLayer
+                attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+                url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+              />
+              {geojson && (
+                <GeoJSONLayer
+                  key={layerKey.current}
+                  data={geojson as GeoJSON.FeatureCollection}
+                  style={(feature) => {
+                    const idx = geojson.features.findIndex((f) => f === feature);
+                    const color = POLYGON_COLORS[(idx >= 0 ? idx : 0) % POLYGON_COLORS.length];
+                    return { color, weight: 2, opacity: 0.9, fillColor: color, fillOpacity: 0.3 };
+                  }}
                 />
-                {geojson && (
-                  <GeoJSONLayer
-                    key={geojsonLayerKey.current}
-                    data={geojson as GeoJSON.FeatureCollection}
-                    style={(feature) => {
-                      const idx = geojson.features.findIndex((f) => f === feature);
-                      return polygonStyle(feature, idx >= 0 ? idx : 0);
-                    }}
-                  />
-                )}
-                <MapBoundsUpdater geojson={geojson} />
-              </MapContainer>
-            )}
+              )}
+              <MapBoundsUpdater geojson={geojson} />
+            </MapContainer>
             {!geojson && (
-              <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                <p className="text-white/30 text-sm">Generate polygons to see them on the map</p>
+              <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-10">
+                <p className="text-white/30 text-sm bg-slate-900/60 rounded-lg px-4 py-2">
+                  Generate polygons to see them on the map
+                </p>
               </div>
             )}
           </div>
@@ -659,14 +666,12 @@ export default function GeoJSONGenerator() {
             <div className="flex items-center justify-between px-5 py-3 border-b border-white/10">
               <h2 className="text-sm font-semibold text-white/80">GeoJSON Output</h2>
               {geojsonString && (
-                <span className="text-xs text-white/40">{geojsonString.length.toLocaleString()} chars</span>
+                <span className="text-xs text-white/30">{geojsonString.length.toLocaleString()} chars</span>
               )}
             </div>
-            <pre className="text-xs text-green-300/80 font-mono overflow-auto p-4 flex-1 leading-relaxed" style={{ maxHeight: "380px" }}>
+            <pre className="text-xs text-green-300/80 font-mono overflow-auto p-4 leading-relaxed" style={{ maxHeight: "340px" }}>
               {geojsonString || (
-                <span className="text-white/20">
-                  {`{\n  "type": "FeatureCollection",\n  "features": []\n}`}
-                </span>
+                <span className="text-white/20">{`{\n  "type": "FeatureCollection",\n  "features": []\n}`}</span>
               )}
             </pre>
           </div>
