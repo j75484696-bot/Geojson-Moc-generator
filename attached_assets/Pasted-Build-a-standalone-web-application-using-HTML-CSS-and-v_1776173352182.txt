@@ -1,0 +1,80 @@
+Build a standalone web application using HTML, CSS, and vanilla JavaScript that generates a valid GeoJSON file containing randomly generated polygons based on user input.
+
+The application must run entirely in the browser (no backend required).
+
+User Interface Requirements:
+
+• Create a clean, simple UI using HTML and CSS
+• Include labeled input fields for the following values:
+
+1. Minimum latitude
+2. Maximum latitude
+3. Minimum longitude
+4. Maximum longitude
+5. Number of polygons to generate
+6. Minimum number of vertices per polygon (must be ≥ 3)
+7. Maximum number of vertices per polygon (must be ≤ 10)
+8. Minimum polygon area (in hectares)
+9. Maximum polygon area (in hectares)
+
+• Include a “Generate GeoJSON” button
+• Include a “Download GeoJSON” button
+• Display generated GeoJSON in a formatted text area or code block
+
+Technical Requirements:
+
+• Use vanilla JavaScript (no frameworks)
+• You may use CDN-based libraries if needed, especially Turf.js for geospatial calculations
+• All logic must run client-side in the browser
+
+GeoJSON Output:
+
+• Output must be a valid GeoJSON FeatureCollection
+• Each feature must be a Polygon
+• Coordinates must be in [longitude, latitude] format
+• Each coordinate must be rounded to a maximum of 6 decimal places
+
+Polygon Constraints (STRICTLY ENFORCED):
+
+1. Each polygon must be a valid simple polygon (no self-intersections)
+2. Each polygon must be self-closing (first and last coordinate must match)
+3. Polygons must not overlap with each other
+4. No polygon may be completely inside another polygon
+5. Each polygon must follow correct GeoJSON winding order (counterclockwise)
+
+Generation Logic:
+
+• Generate polygons within the given bounding box
+• Randomly choose vertex count between min and max for each polygon
+• Generate points around a central point and sort by angle to avoid self-intersection
+• Use Turf.js to:
+
+* Calculate polygon area (convert to hectares)
+* Detect overlaps and intersections
+* Detect containment between polygons
+
+• If a polygon fails any rule, discard it and regenerate
+
+Structure:
+
+• Organize code clearly into sections:
+
+* Input handling
+* Polygon generation
+* Validation
+* GeoJSON formatting
+* UI rendering
+
+• Use modular, readable functions
+• Add helpful comments explaining key logic
+
+Bonus Features (optional but preferred):
+
+• Display polygons visually on a map using a library like Leaflet
+• Add a loading indicator while polygons are being generated
+• Add validation messages for incorrect user inputs
+• Add a retry limit to prevent infinite loops
+
+End Result:
+
+The user should be able to enter inputs, generate valid non-overlapping polygons that meet all constraints, view the GeoJSON in the browser, and download it as a .geojson file.
