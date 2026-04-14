@@ -1,0 +1,8 @@
+uploads = []
+generated = []
+
+[[outputs]]
+id = "Kfp05-yQ-NCfTfWlBuEDW"
+uri = "file://INSTRUCTIONS.md"
+type = "text"
+title = "GeoJSON Generator — User Guide"
