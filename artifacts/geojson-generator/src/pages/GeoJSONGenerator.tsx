@@ -34,16 +34,35 @@ const MAX_RETRIES = 300;
 const HA_TO_M2 = 10000;
 
 const DEFAULT_INPUTS: GeneratorInputs = {
-  minLat: -30,
-  maxLat: 30,
-  minLng: -30,
-  maxLng: 30,
+  minLat: -5,
+  maxLat: 20,
+  minLng: 10,
+  maxLng: 40,
   numPolygons: 5,
   minVertices: 4,
   maxVertices: 7,
-  minAreaHa: 5000,
-  maxAreaHa: 20000,
+  minAreaHa: 500000,
+  maxAreaHa: 2000000,
 };
+
+interface RegionPreset {
+  label: string;
+  minLat: number;
+  maxLat: number;
+  minLng: number;
+  maxLng: number;
+}
+
+const REGION_PRESETS: RegionPreset[] = [
+  { label: "Africa",        minLat: -35, maxLat: 37,  minLng: -18, maxLng: 52  },
+  { label: "Europe",        minLat: 36,  maxLat: 71,  minLng: -11, maxLng: 40  },
+  { label: "N. America",    minLat: 25,  maxLat: 70,  minLng: -130,maxLng: -60 },
+  { label: "S. America",    minLat: -55, maxLat: 13,  minLng: -82, maxLng: -34 },
+  { label: "Asia",          minLat: 10,  maxLat: 55,  minLng: 60,  maxLng: 135 },
+  { label: "SE Asia",       minLat: -10, maxLat: 25,  minLng: 95,  maxLng: 141 },
+  { label: "Australia",     minLat: -44, maxLat: -10, minLng: 113, maxLng: 154 },
+  { label: "Middle East",   minLat: 12,  maxLat: 42,  minLng: 25,  maxLng: 63  },
+];
 
 const POLYGON_COLORS = [
   "#3b82f6", "#22c55e", "#ef4444", "#f59e0b", "#a855f7",
@@ -387,6 +406,20 @@ export default function GeoJSONGenerator() {
     setCenters(Array.from({ length: n }, () => ({ lat: "", lng: "" })));
   }, [formValues.numPolygons]);
 
+  const applyPreset = useCallback((preset: RegionPreset) => {
+    setFormValues((prev) => ({
+      ...prev,
+      minLat: String(preset.minLat),
+      maxLat: String(preset.maxLat),
+      minLng: String(preset.minLng),
+      maxLng: String(preset.maxLng),
+    }));
+    // Clear centers so they'll be randomized within the new region
+    const n = Math.max(1, Math.min(100, parseInt(formValues.numPolygons) || 1));
+    setCenters(Array.from({ length: n }, () => ({ lat: "", lng: "" })));
+    setErrors({});
+  }, [formValues.numPolygons]);
+
   const handleGenerate = useCallback(() => {
     const { inputs, errors: valErrors } = validateInputs(formValues);
     if (!inputs) { setErrors(valErrors); return; }
@@ -461,14 +494,33 @@ export default function GeoJSONGenerator() {
 
           {/* Bounding Box */}
           <section className="bg-white/5 border border-white/10 rounded-2xl p-5">
-            <h2 className="text-xs font-semibold text-white/50 uppercase tracking-widest mb-4">Bounding Box</h2>
+            <h2 className="text-xs font-semibold text-white/50 uppercase tracking-widest mb-3">Bounding Box</h2>
+
+            {/* Region presets */}
+            <div className="mb-4">
+              <p className="text-xs text-white/40 mb-2">Quick region presets — sets the bounding box to a land area:</p>
+              <div className="flex flex-wrap gap-1.5">
+                {REGION_PRESETS.map((preset) => (
+                  <button
+                    key={preset.label}
+                    onClick={() => applyPreset(preset)}
+                    className="text-xs px-2.5 py-1 rounded-lg bg-white/8 hover:bg-blue-600/40 border border-white/15 hover:border-blue-500/50 text-white/60 hover:text-blue-200 transition"
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             <div className="grid grid-cols-2 gap-3">
               <InputField label="Min Latitude" name="minLat" value={formValues.minLat} onChange={handleChange} error={errors.minLat} step="0.000001" placeholder="-90 to 90" />
               <InputField label="Max Latitude" name="maxLat" value={formValues.maxLat} onChange={handleChange} error={errors.maxLat} step="0.000001" placeholder="-90 to 90" />
               <InputField label="Min Longitude" name="minLng" value={formValues.minLng} onChange={handleChange} error={errors.minLng} step="0.000001" placeholder="-180 to 180" />
               <InputField label="Max Longitude" name="maxLng" value={formValues.maxLng} onChange={handleChange} error={errors.maxLng} step="0.000001" placeholder="-180 to 180" />
             </div>
-            <p className="text-xs text-white/30 mt-3">Used as fallback for polygons with no manual center.</p>
+            <p className="text-xs text-white/30 mt-3">
+              Polygons with blank centers will be placed randomly within this box.
+            </p>
           </section>
 
           {/* Polygon Settings */}
@@ -481,8 +533,12 @@ export default function GeoJSONGenerator() {
                 <InputField label="Max Vertices" name="maxVertices" value={formValues.maxVertices} onChange={handleChange} error={errors.maxVertices} step="1" hint="≤ 10" />
               </div>
               <div className="grid grid-cols-2 gap-3">
-                <InputField label="Min Area (ha)" name="minAreaHa" value={formValues.minAreaHa} onChange={handleChange} error={errors.minAreaHa} step="1" />
-                <InputField label="Max Area (ha)" name="maxAreaHa" value={formValues.maxAreaHa} onChange={handleChange} error={errors.maxAreaHa} step="1" />
+                <InputField label="Min Area (ha)" name="minAreaHa" value={formValues.minAreaHa} onChange={handleChange} error={errors.minAreaHa} step="1000" />
+                <InputField label="Max Area (ha)" name="maxAreaHa" value={formValues.maxAreaHa} onChange={handleChange} error={errors.maxAreaHa} step="1000" />
+              </div>
+              <div className="mt-2 text-xs text-white/30 leading-relaxed">
+                <span className="text-white/50 font-medium">Size guide:</span>{" "}
+                10,000 ha = 100 km² (city) · 500,000 ha = 5,000 km² (small country) · 2,000,000 ha = country-scale
               </div>
             </div>
           </section>
