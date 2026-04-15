@@ -490,7 +490,10 @@ export default function GeoJSONGenerator() {
       <div className="max-w-7xl mx-auto px-4 py-6 grid grid-cols-1 lg:grid-cols-[400px_1fr] gap-6">
 
         {/* ── Left Panel ── */}
-        <aside className="flex flex-col gap-4 overflow-y-auto" style={{ maxHeight: "calc(100vh - 80px)" }}>
+        <aside className="flex flex-col" style={{ height: "calc(100vh - 80px)" }}>
+
+          {/* Scrollable form area */}
+          <div className="flex-1 overflow-y-auto flex flex-col gap-4 pb-3 pr-0.5">
 
           {/* Bounding Box */}
           <section className="bg-white/5 border border-white/10 rounded-2xl p-5">
@@ -612,47 +615,6 @@ export default function GeoJSONGenerator() {
             </div>
           </section>
 
-          {/* Actions */}
-          <div className="flex flex-col gap-2">
-            <button
-              onClick={handleGenerate}
-              disabled={loading}
-              className="w-full bg-blue-600 hover:bg-blue-500 disabled:bg-blue-800 disabled:cursor-not-allowed text-white font-semibold py-3 rounded-xl transition-all flex items-center justify-center gap-2 text-sm"
-            >
-              {loading ? (
-                <>
-                  <svg className="animate-spin w-4 h-4" viewBox="0 0 24 24" fill="none">
-                    <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                    <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.4 0 0 5.4 0 12h4z" />
-                  </svg>
-                  Generating…
-                </>
-              ) : (
-                "Generate GeoJSON"
-              )}
-            </button>
-            <button
-              onClick={handleDownload}
-              disabled={!geojsonString}
-              className="w-full bg-white/10 hover:bg-white/20 disabled:opacity-30 disabled:cursor-not-allowed text-white font-medium py-3 rounded-xl transition-all text-sm border border-white/10"
-            >
-              Download .geojson
-            </button>
-          </div>
-
-          {/* Status message */}
-          {statusMsg && (
-            <div className={`rounded-xl p-3 text-sm border ${
-              generatedCount < clampedNum && generatedCount > 0
-                ? "bg-yellow-500/10 border-yellow-500/30 text-yellow-300"
-                : generatedCount === 0
-                ? "bg-red-500/10 border-red-500/30 text-red-300"
-                : "bg-green-500/10 border-green-500/30 text-green-300"
-            }`}>
-              {statusMsg}
-            </div>
-          )}
-
           {/* Generated polygon details */}
           {geojson && geojson.features.length > 0 && (
             <div className="bg-white/5 border border-white/10 rounded-2xl p-4">
@@ -679,6 +641,52 @@ export default function GeoJSONGenerator() {
               </div>
             </div>
           )}
+
+          </div>{/* end scrollable area */}
+
+          {/* ── Sticky action bar — always visible ── */}
+          <div className="pt-3 border-t border-white/10 flex flex-col gap-2 flex-shrink-0">
+            <div className="flex gap-2">
+              <button
+                onClick={handleGenerate}
+                disabled={loading}
+                className="flex-1 bg-blue-600 hover:bg-blue-500 disabled:bg-blue-800 disabled:cursor-not-allowed text-white font-semibold py-3 rounded-xl transition-all flex items-center justify-center gap-2 text-sm"
+              >
+                {loading ? (
+                  <>
+                    <svg className="animate-spin w-4 h-4" viewBox="0 0 24 24" fill="none">
+                      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                      <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.4 0 0 5.4 0 12h4z" />
+                    </svg>
+                    Generating…
+                  </>
+                ) : (
+                  "Generate GeoJSON"
+                )}
+              </button>
+              <button
+                onClick={handleDownload}
+                disabled={!geojsonString}
+                title={geojsonString ? "Download polygons.geojson" : "Generate polygons first"}
+                className="flex-1 bg-white/10 hover:bg-white/20 disabled:opacity-30 disabled:cursor-not-allowed text-white font-medium py-3 rounded-xl transition-all text-sm border border-white/10"
+              >
+                Download .geojson
+              </button>
+            </div>
+
+            {statusMsg && (
+              <div className={`rounded-xl px-3 py-2 text-sm border ${
+                generatedCount < clampedNum && generatedCount > 0
+                  ? "bg-yellow-500/10 border-yellow-500/30 text-yellow-300"
+                  : generatedCount === 0 && statusMsg
+                  ? "bg-red-500/10 border-red-500/30 text-red-300"
+                  : "bg-green-500/10 border-green-500/30 text-green-300"
+              }`}>
+                {statusMsg}
+              </div>
+            )}
+          </div>
+
         </aside>
 
         {/* ── Right Panel ── */}
