@@ -139,7 +139,16 @@ function buildPolygon(
   ]);
   scaled.push([...scaled[0]]);
 
-  return turf.polygon([scaled]);
+  const result = turf.polygon([scaled]);
+
+  // Reject self-intersecting polygons (can occur when lat/lng degree scales differ)
+  try {
+    if (turf.kinks(result).features.length > 0) return null;
+  } catch {
+    return null;
+  }
+
+  return result;
 }
 
 function polygonsConflict(a: Feature<Polygon>, b: Feature<Polygon>): boolean {
